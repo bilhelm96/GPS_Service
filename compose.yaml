@@ -1,0 +1,39 @@
+x-gps-common: &gps-common
+  build: .
+  image: gps-service:latest
+  container_name: gps-service
+  restart: unless-stopped
+  ports:
+    - "1883:1883"
+    - "8080:8080"
+
+x-gps-env: &gps-env
+  GPSD_HOST: "127.0.0.1"
+  GPSD_PORT: "2947"
+  MQTT_HOST: "127.0.0.1"
+  MQTT_PORT: "1883"
+  MQTT_TOPIC: "trailer/gps"
+  HTTP_PORT: "8080"
+  DEFAULT_LAT: "39.773200"
+  DEFAULT_LON: "-74.885400"
+  DEFAULT_ALT: "40.0"
+
+services:
+  gps-i2c:
+    <<: *gps-common
+    profiles: ["i2c"]
+    devices:
+      - "/dev/i2c-1:/dev/i2c-1"
+    environment:
+      <<: *gps-env
+      GPS_DEVICE: "/dev/i2c-1"
+
+  gps-serial:
+    <<: *gps-common
+    profiles: ["serial"]
+    devices:
+      - "/dev/ttyAMA0:/dev/ttyAMA0"
+    environment:
+      <<: *gps-env
+      GPS_DEVICE: "/dev/ttyAMA0"
+      GPS_BAUD: "9600"

@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+README.md
+license.md
+Dockerfile
+compose.yaml
+build-deploy.sh
+node_modules
+__pycache__
+*.log
