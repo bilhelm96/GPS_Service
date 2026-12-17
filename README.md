@@ -4,30 +4,34 @@
 
 ## API Usage
 
-The service exposes the latest GPS position and UTC timestamp across three interfaces: **HTTP REST**, **WebSocket**, and **MQTT Pub/Sub**. All three interfaces emit the same JSON payload schema.
+The service exposes the latest GPS position and UTC timestamp via **HTTP REST** and **MQTT Pub/Sub**.
 
 ### JSON Payload Schema
 
 ```json
-{
-  "hour": 15,
-  "min": 42,
-  "sec": 18,
-  "lat": 39.7732,
-  "lon": -74.8854,
-  "alt": 40.0,
-  "fixType": 3
-}
+    "gps"{
+        "latitude": float,
+        "longitude": float,
+        "altitude": float,
+        "accuracy": float,
+        "fixType": int,
+    },
+    "time": {
+        "hour": int,
+        "min": int,
+        "sec": int,
+    },
 ```
 | Field | Type | Description |
 | ----- | --------| ---------------------------------------- |
 | hour | integer | UTC hour (0–23) |
 | min | integer | UTC minute (0–59) |
 | sec | integer | UTC second (0–59) |
-| lat | float | Latitude in decimal degrees (positive = North, negative = South) |
-| lon | float | Longitude in decimal degrees (positive = East, negative = West) |
-| alt | float | Altitude above mean sea level in meters |
+| latitude | float | Latitude in decimal degrees (positive = North, negative = South) |
+| longitude | float | Longitude in decimal degrees (positive = East, negative = West) |
+| altitude | float | Altitude above mean sea level in meters |
 | fixType | integer| GNSS fix status: 0/1 = No Fix, 2 = 2D Fix, 3 = 3D Fix
+| accuracy | float | GNSS fix area of uncertainy in meters |
 
 **Coordinate Fallback Behavior**
 - Live Fix (fixType >= 2): Reports current coordinates from the MAX-M10S and caches them in memory.
@@ -36,26 +40,19 @@ The service exposes the latest GPS position and UTC timestamp across three inter
 
 **API Options**
 1. REST API (On-Demand Poll)
-  - Endpoint: GET /getupdate
+  - Endpoint: GET /getupdate: all data
+  - Endpoint GET /getpos: Location data
+  - Endpoint GET /gettime: Time data
   - Default Port: 8080 
   - Content-Type: application/json
   - Example Request: `curl -s http://<device-ip>:8080/getupdate`
-  - Web Test UI :Navigating to `http://<device-ip>:8080/` serves the built-in test page (index.html + script.js) for live WebSocket and on-demand REST inspection.
+  - Web Test UI :Navigating to `http://<device-ip>:8080/` serves the built-in test page (index.html + script.js) for on-demand REST inspection.
 
-2. WebSocket Stream (Real-Time Push)
-- Endpoint: `ws://<device-ip>:8080/ws`. Behavior: Immediately pushes the cached JSON payload upon client connection, then broadcasts updates at the configured POLL_INTERVAL (default 1.0s).
-- Example Client (JavaScript): 
-```
-const ws = new WebSocket(`ws://${window.location.host}/ws`);
-ws.onmessage = (event) => {
-  const gps = JSON.parse(event.data);
-  console.log(gps.lat, gps.lon, gps.fixType);
-};
-```
-3. MQTT Pub/Sub (Embedded Broker)
+2. MQTT Pub/Sub (Embedded Broker)
 An Eclipse Mosquitto broker runs inside the container on port 1883 (anonymous access enabled by default). The GPS service publishes the JSON payload once per POLL_INTERVAL.
 - Broker: `<device-ip>:1883`
-- Default Topic: `trailer/gps` (configurable via MQTT_TOPIC)
+- Topic header is configurable via the MQTT_TOPIC environment variable
+- Subtopics are /gps and /time
 - QoS: 0 (not retained)
 - Example Subscriber (mosquitto_sub):
 ```Bash
@@ -109,7 +106,7 @@ docker run -d \
   -e GPSD_PORT="2947" \
   -e MQTT_HOST="127.0.0.1" \
   -e MQTT_PORT="1883" \
-  -e MQTT_TOPIC="trailer/gps" \
+  -e MQTT_TOPIC="trailer" \
   -e HTTP_PORT="8080" \
   -e DEFAULT_LAT="39.773200" \
   -e DEFAULT_LON="-74.885400" \
@@ -131,7 +128,7 @@ docker run -d \
   -e GPSD_PORT="2947" \
   -e MQTT_HOST="127.0.0.1" \
   -e MQTT_PORT="1883" \
-  -e MQTT_TOPIC="trailer/gps" \
+  -e MQTT_TOPIC="trailer" \
   -e HTTP_PORT="8080" \
   -e DEFAULT_LAT="39.773200" \
   -e DEFAULT_LON="-74.885400" \
@@ -159,7 +156,7 @@ services:
       GPSD_PORT: "2947"
       MQTT_HOST: "127.0.0.1"
       MQTT_PORT: "1883"
-      MQTT_TOPIC: "trailer/gps"
+      MQTT_TOPIC: "trailer"
       HTTP_PORT: "8080"
       DEFAULT_LAT: "39.773200"
       DEFAULT_LON: "-74.885400"
@@ -184,7 +181,7 @@ services:
       GPSD_PORT: "2947"
       MQTT_HOST: "127.0.0.1"
       MQTT_PORT: "1883"
-      MQTT_TOPIC: "trailer/gps"
+      MQTT_TOPIC: "trailer"
       HTTP_PORT: "8080"
       DEFAULT_LAT: "39.773200"
       DEFAULT_LON: "-74.885400"

@@ -1,14 +1,12 @@
 import asyncio
 import json
 import os
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Set
 
 import gpsd
 import paho.mqtt.client as mqtt
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -17,30 +15,33 @@ GPSD_HOST = os.getenv("GPSD_HOST", "127.0.0.1")
 GPSD_PORT = int(os.getenv("GPSD_PORT", "2947"))
 MQTT_HOST = os.getenv("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_TOPIC = os.getenv("MQTT_TOPIC", "trailer/gps")
+MQTT_TOPIC = os.getenv("MQTT_TOPIC", "trailer").rstrip("/")
 DEFAULT_LAT = float(os.getenv("DEFAULT_LAT", "39.773200"))
 DEFAULT_LON = float(os.getenv("DEFAULT_LON", "-74.885400"))
 DEFAULT_ALT = float(os.getenv("DEFAULT_ALT", "40.0"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.0"))
 
-# Shared state matching your ESP32-S2 fallback behavior
+# Shared state with fallback logic (Live -> Cached Last Fix -> Default)
 state = {
     "has_valid_fix": False,
     "last_lat": DEFAULT_LAT,
     "last_lon": DEFAULT_LON,
     "last_alt": DEFAULT_ALT,
+    "last_accuracy": None,
     "current_payload": {
+        "latitude": DEFAULT_LAT,
+        "longitude": DEFAULT_LON,
+        "altitude": DEFAULT_ALT,
+        "accuracy": None,
+        "fixType": 0,
+    },
+    "current_time": {
         "hour": 0,
         "min": 0,
         "sec": 0,
-        "lat": DEFAULT_LAT,
-        "lon": DEFAULT_LON,
-        "alt": DEFAULT_ALT,
-        "fixType": 0,
     },
 }
 
-active_websockets: Set[WebSocket] = set()
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="rpi5-gps-service")
 
 
@@ -55,78 +56,93 @@ def connect_gpsd() -> bool:
 
 def build_payload() -> dict:
     now = datetime.now(timezone.utc)
-    payload = {
+    time_data = {
         "hour": now.hour,
         "min": now.minute,
         "sec": now.second,
-        "lat": state["last_lat"] if state["has_valid_fix"] else DEFAULT_LAT,
-        "lon": state["last_lon"] if state["has_valid_fix"] else DEFAULT_LON,
-        "alt": state["last_alt"] if state["has_valid_fix"] else DEFAULT_ALT,
+    }
+
+    pos_data = {
+        "latitude": state["last_lat"] if state["has_valid_fix"] else DEFAULT_LAT,
+        "longitude": state["last_lon"] if state["has_valid_fix"] else DEFAULT_LON,
+        "altitude": state["last_alt"] if state["has_valid_fix"] else DEFAULT_ALT,
+        "accuracy": state["last_accuracy"],
         "fixType": 0,
     }
 
     try:
         packet = gpsd.get_current()
-        # gpsd mode: 0/1 = no fix, 2 = 2D fix, 3 = 3D fix
         mode = getattr(packet, "mode", 0)
-        payload["fixType"] = mode
+        pos_data["fixType"] = mode
 
+        # Pull GPS UTC time if available
         if getattr(packet, "time", None):
-            # Parse ISO-8601 UTC timestamp from gpsd (e.g., "2026-12-09T20:06:00.000Z")
             ts = datetime.fromisoformat(packet.time.replace("Z", "+00:00"))
-            payload["hour"] = ts.hour
-            payload["min"] = ts.minute
-            payload["sec"] = ts.second
+            time_data = {
+                "hour": ts.hour,
+                "min": ts.minute,
+                "sec": ts.second,
+            }
 
+        # Pull position and accuracy on 2D/3D fix
         if mode >= 2:
             state["has_valid_fix"] = True
             state["last_lat"] = round(float(packet.lat), 7)
             state["last_lon"] = round(float(packet.lon), 7)
-            if mode >= 3 and getattr(packet, "alt", None) is not None:
+
+            # Combined horizontal accuracy (meters) from gpsd epx/epy if available
+            error = getattr(packet, "error", {}) or {}
+            epx = error.get("x")
+            epy = error.get("y")
+            if epx is not None and epy is not None:
+                state["last_accuracy"] = round((epx**2 + epy**2) ** 0.5, 2)
+
+            if mode >= 3 and getattr(packet, "altitude", None) is not None:
                 state["last_alt"] = round(float(packet.alt), 2)
 
-            payload["lat"] = state["last_lat"]
-            payload["lon"] = state["last_lon"]
-            payload["alt"] = state["last_alt"]
+            pos_data["latitude"] = state["last_lat"]
+            pos_data["longitude"] = state["last_lon"]
+            pos_data["altitude"] = state["last_alt"]
+            pos_data["accuracy"] = state["last_accuracy"]
 
     except Exception as exc:
         print(f"[GPSD] Read error: {exc} — reconnecting...")
         connect_gpsd()
 
-    state["current_payload"] = payload
-    return payload
+    state["current_payload"] = pos_data
+    state["current_time"] = time_data
+    return pos_data
 
 
-async def gps_publisher_loop():
+async def mqtt_publisher_loop():
     mqtt_client.reconnect_delay_set(min_delay=1, max_delay=10)
     mqtt_client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
     mqtt_client.loop_start()
     connect_gpsd()
 
     while True:
-        payload = build_payload()
-        json_str = json.dumps(payload)
+        build_payload()
 
-        # Publish to embedded Mosquitto broker
         if mqtt_client.is_connected():
-            mqtt_client.publish(MQTT_TOPIC, json_str)
+            # Main position + accuracy payload (e.g., trailer/gps)
+            mqtt_client.publish(f"{MQTT_TOPIC}/gps", json.dumps(state["current_payload"]))
 
-        # Broadcast to active WebSocket clients
-        dead_sockets = []
-        for ws in active_websockets:
-            try:
-                await ws.send_text(json_str)
-            except Exception:
-                dead_sockets.append(ws)
-        for ws in dead_sockets:
-            active_websockets.discard(ws)
+            # Separate UTC time topic (e.g., trailer/time)
+            mqtt_client.publish(f"{MQTT_TOPIC}/time", json.dumps(state["current_time"]))
+
+            # Flat accuracy value (e.g., trailer/accuracy)
+            if state["current_payload"]["accuracy"] is not None:
+                mqtt_client.publish(
+                    f"{MQTT_TOPIC}/accuracy",
+                    str(state["current_payload"]["accuracy"]),
+                )
 
         await asyncio.sleep(POLL_INTERVAL)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(gps_publisher_loop())
+    task = asyncio.create_task(mqtt_publisher_loop())
     yield
     task.cancel()
     mqtt_client.loop_stop()
@@ -141,18 +157,20 @@ async def get_update():
     return JSONResponse(content=state["current_payload"])
 
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    active_websockets.add(websocket)
-    # Immediately send cached state on connect (matching ESP32-S2 behavior)
-    await websocket.send_text(json.dumps(state["current_payload"]))
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        active_websockets.discard(websocket)
+@app.get("/getpos")
+async def get_pos():
+    return JSONResponse(content={
+        "latitude": state["current_payload"]["latitude"],
+        "longitude": state["current_payload"]["longitude"],
+        "altitude": state["current_payload"]["altitude"],
+        "accuracy": state["current_payload"]["accuracy"],
+    })
 
 
-# Serve index.html and script.js at /
+@app.get("/gettime")
+async def get_time():
+    return JSONResponse(content=state["current_time"])
+
+
+# Optional: keep static/ mounted if you ever re-enable a web UI later
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
